@@ -1,0 +1,11 @@
+# KIRAN AI 3D RELIEF - NVIDIA RTX GPU Acceleration Dependencies (e.g., RTX 4050 6GB VRAM)
+# Install PyTorch CUDA wheels FIRST:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# Then install this file:
+#   pip install -r backend/requirements-gpu.txt
+
+-r requirements.txt
+onnxruntime-gpu>=1.19.0
+diffusers>=0.31.0
+xformers>=0.0.28; sys_platform == "linux"
+einops>=0.8.0
