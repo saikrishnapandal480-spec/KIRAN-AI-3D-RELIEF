@@ -139,6 +139,43 @@ def detect_hardware() -> Dict[str, Any]:
     }
 
 
+def get_public_hardware_status() -> Dict[str, Any]:
+    """
+    Return sanitized compute capability profile safe for public API responses.
+    Omits host GPU name, CPU count, RAM/disk sizes, driver details, and library versions
+    unless EXPOSE_HARDWARE_DETAILS=true is explicitly set server-side.
+    """
+    from ..config import EXPOSE_HARDWARE_DETAILS
+
+    full = detect_hardware()
+    if EXPOSE_HARDWARE_DETAILS:
+        return full
+
+    is_gpu = full["device"] in ("cuda", "directml")
+    public_warnings: List[str] = []
+    if not is_gpu:
+        public_warnings.append(
+            "Backend is operating in CPU mode. Generation takes slightly longer than GPU-accelerated processing."
+        )
+    return {
+        "device": "gpu" if is_gpu else "cpu",
+        "cuda_available": bool(full["cuda_available"]),
+        "gpu_name": None,
+        "vram_total_gb": 0.0,
+        "vram_free_gb": 0.0,
+        "cpu_count": 0,
+        "ram_total_gb": 0.0,
+        "ram_available_gb": 0.0,
+        "disk_free_gb": 0.0,
+        "onnx_providers": [],
+        "torch_version": None,
+        "recommended_quality": full["recommended_quality"],
+        "recommended_model": full["recommended_model"],
+        "recommended_tile_size": full["recommended_tile_size"],
+        "warnings": public_warnings,
+    }
+
+
 def free_memory() -> None:
     """Release unused Python/CUDA memory between heavy pipeline stages."""
     gc.collect()

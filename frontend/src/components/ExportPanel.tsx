@@ -4,9 +4,10 @@ import type { ProjectDetail } from '../types';
 
 interface ExportPanelProps {
   project: ProjectDetail;
+  onDownloadLocal?: (projectId: string, fmt: 'stl' | 'obj' | 'ply' | 'glb' | 'heightmap' | 'depth' | 'depth_raw' | 'normal' | 'manifest') => Promise<void>;
 }
 
-export function ExportPanel({ project }: ExportPanelProps) {
+export function ExportPanel({ project, onDownloadLocal }: ExportPanelProps) {
   const ready = project.report?.ready_for_export ?? true;
 
   const secondaryFormats: {
@@ -45,6 +46,12 @@ export function ExportPanel({ project }: ExportPanelProps) {
       <a
         href={api.downloadUrl(project.id, 'stl')}
         download
+        onClick={(e) => {
+          if (onDownloadLocal && ready) {
+            e.preventDefault();
+            onDownloadLocal(project.id, 'stl');
+          }
+        }}
         className={`flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-bronze-500 to-bronze-300 px-4 py-3 text-xs font-bold text-obsidian-950 shadow-lg shadow-bronze-500/25 transition hover:brightness-110 ${
           !ready ? 'pointer-events-none opacity-40' : ''
         }`}
@@ -65,6 +72,12 @@ export function ExportPanel({ project }: ExportPanelProps) {
               key={item.fmt}
               href={api.downloadUrl(project.id, item.fmt)}
               download
+              onClick={(e) => {
+                if (onDownloadLocal) {
+                  e.preventDefault();
+                  onDownloadLocal(project.id, item.fmt);
+                }
+              }}
               className="flex items-center justify-between rounded-lg border border-white/[0.07] bg-obsidian-950/75 px-3 py-2 transition hover:border-bronze-400/45 hover:bg-obsidian-850"
             >
               <div className="flex items-center gap-2.5">

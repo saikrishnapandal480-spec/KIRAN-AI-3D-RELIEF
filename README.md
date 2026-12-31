@@ -110,3 +110,56 @@ Run the 5-category end-to-end acceptance suite:
 .\.venv\Scripts\python.exe backend\tests\test_acceptance.py
 ```
 This tests close-up portrait, full-body photo, family group photo, trees & leaves, and complex background scenes through both independent engines, validates STL watertight manifold geometry, checks AI-depth authenticity (non-brightness), and verifies HTTP download endpoints.
+
+> **Note for fresh clones:** `tests/test_photos/` and `tests/acceptance_outputs/` are excluded via `.gitignore`. Place your own test images in `tests/test_photos/` matching the filenames in `backend/tests/test_acceptance.py` before running the suite.
+
+Run the deployment security test suite:
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend\tests\test_security_deployment.py -v
+```
+
+---
+
+## Secure Deployment (Vercel Frontend + Remote FastAPI Backend)
+
+The React/Vite frontend (`frontend/`) deploys cleanly as a static site on **Vercel**, while the Python AI backend (`backend/`) **cannot** run on Vercel Serverless Functions (PyTorch/ONNX/MediaPipe/OpenCV bundles, ~1.4 GB cached AI models, SQLite/local file storage, single-worker background threads, and long CPU/GPU inference).
+
+### 1. Deploy the Frontend to Vercel
+- Set Vercel **Root Directory** to `frontend`.
+- Framework preset: **Vite** (output directory: `dist`). `frontend/vercel.json` provides SPA routing and baseline security headers.
+- Add environment variable:
+  - `VITE_API_BASE_URL=https://your-backend-domain.example.com` (public backend URL only, no trailing slash).
+- **Never** place API keys, tokens, or secrets in `VITE_*` variables — Vite bundles them into client-side JavaScript.
+
+### 2. Run the Hardened Backend on a Persistent Host
+- Use a persistent CPU/GPU server (e.g., Linux/Windows RTX host, RunPod, Railway/Fly/Render with persistent volume, or your local RTX PC behind **Cloudflare Tunnel** + **Cloudflare Access** for private testing).
+- Start in production mode (single worker for SQLite lock safety, no `--reload`):
+  ```powershell
+  $env:HOST = "127.0.0.1"
+  $env:PORT = "8000"
+  $env:ALLOWED_ORIGINS = "https://your-kiran-app.vercel.app"
+  $env:TRUST_PROXY_HEADERS = "true"   # Only when behind Cloudflare Tunnel / trusted proxy
+  .\scripts\start_backend.ps1
+  ```
+- See [.env.example](.env.example) and [frontend/.env.example](frontend/.env.example) for all configuration options:
+  - `ALLOWED_ORIGINS` — exact comma-separated frontend origins (wildcard `*` is rejected).
+  - `ENABLE_PUBLIC_MODEL_DOWNLOADS` — `false` by default (`POST /api/models/{id}/download` returns `403`). Pre-download models locally with `scripts/download_models.py`.
+  - `EXPOSE_HARDWARE_DETAILS` — `false` by default (hides GPU name, CPU count, RAM/disk, and library versions).
+  - `MAX_UPLOAD_MB` (`60`), `MAX_IMAGE_PIXELS` (`48000000`), `MAX_BATCH_SIZE` (`5`), `MAX_PENDING_JOBS` (`12`), and per-IP rate limits (`RATE_LIMIT_*_PER_MIN`).
+
+### 3. Security Defaults Built Into the Backend
+- Strict CORS matching `ALLOWED_ORIGINS` only (`allow_credentials=False`, no wildcard).
+- Streaming upload enforcement in 1 MB chunks (returns `413` and removes partial files immediately without buffering >60 MB in RAM).
+- Pillow decompression-bomb limits and dimension validation on uploads and depth-editor base64 PNG rebuilds.
+- Strict hex ID validation and filename allowlist preventing path traversal and arbitrary directory creation.
+- Local usernames, Windows/POSIX paths, model cache paths, hardware specs, and raw Python exception strings stripped from public API responses.
+- SSE `: keepalive` heartbeats every 15s to prevent idle proxy drops.
+- Security response headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy`).
+
+### 4. Initial Testing via Cloudflare Tunnel
+- Cloudflare Tunnel can safely expose `http://127.0.0.1:8000` over HTTPS for **initial private testing** when protected by **Cloudflare Access** (Zero Trust email/OTP login) in front of the tunnel.
+- Do **not** open it to anonymous public traffic until the remaining production items below are added:
+  - User authentication and authorization (per-user API/session auth).
+  - Per-user project/upload isolation (currently all projects share one SQLite DB).
+  - Automated storage cleanup / TTL or object storage (S3/R2) for generated STL/mesh folders.
+  - External job queue / multi-worker scaling if handling concurrent public users.

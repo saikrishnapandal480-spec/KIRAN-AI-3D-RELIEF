@@ -3,22 +3,114 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Set
 
 APP_NAME = "KIRAN AI 3D RELIEF"
 APP_VERSION = "1.0.0"
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-BACKEND_DIR = ROOT_DIR / "backend"
-DATA_DIR = BACKEND_DIR / "data"
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, *, min_val: int = 1, max_val: int | None = None) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _env_origins(name: str, default: List[str]) -> List[str]:
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return list(default)
+    origins: List[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        # Strictly forbid wildcard origins for secure cross-origin deployment
+        if not cleaned or cleaned == "*" or "://" not in cleaned:
+            continue
+        if cleaned not in origins:
+            origins.append(cleaned)
+    return origins or list(default)
+
+
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(sys.executable).resolve().parent
+    BACKEND_DIR = ROOT_DIR
+else:
+    ROOT_DIR = Path(__file__).resolve().parents[2]
+    BACKEND_DIR = ROOT_DIR / "backend"
+
+# Production-safe configurable data directory (defaults to backend/data/ in dev)
+_data_dir_env = os.environ.get("KIRAN_DATA_DIR", "").strip()
+DATA_DIR = (
+    Path(_data_dir_env).expanduser().resolve()
+    if _data_dir_env
+    else (BACKEND_DIR / "data").resolve()
+)
 UPLOADS_DIR = DATA_DIR / "uploads"
 PROJECTS_DIR = DATA_DIR / "projects"
-MODELS_DIR = DATA_DIR / "models"
+
+# Configurable AI model directory (defaults to DATA_DIR/models; HF cache also searched)
+_models_dir_env = os.environ.get("KIRAN_MODELS_DIR", "").strip()
+MODELS_DIR = (
+    Path(_models_dir_env).expanduser().resolve()
+    if _models_dir_env
+    else (DATA_DIR / "models").resolve()
+)
 DB_PATH = DATA_DIR / "kiran_relief.db"
 
 for _d in (DATA_DIR, UPLOADS_DIR, PROJECTS_DIR, MODELS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+
+# Security & deployment settings (server-side only; never expose secrets to frontend)
+ALLOWED_ORIGINS: List[str] = _env_origins(
+    "ALLOWED_ORIGINS",
+    ["http://127.0.0.1:5173", "http://localhost:5173"],
+)
+ENABLE_PUBLIC_MODEL_DOWNLOADS: bool = _env_bool("ENABLE_PUBLIC_MODEL_DOWNLOADS", False)
+EXPOSE_HARDWARE_DETAILS: bool = _env_bool("EXPOSE_HARDWARE_DETAILS", False)
+TRUST_PROXY_HEADERS: bool = _env_bool("TRUST_PROXY_HEADERS", False)
+
+MAX_UPLOAD_MB: int = _env_int("MAX_UPLOAD_MB", 60, min_val=1, max_val=200)
+MAX_UPLOAD_BYTES: int = MAX_UPLOAD_MB * 1024 * 1024
+UPLOAD_CHUNK_BYTES: int = 1024 * 1024  # 1 MB streaming chunks
+MAX_IMAGE_PIXELS: int = _env_int("MAX_IMAGE_PIXELS", 48_000_000, min_val=1_000_000, max_val=120_000_000)
+MAX_IMAGE_DIMENSION: int = _env_int("MAX_IMAGE_DIMENSION", 12000, min_val=512, max_val=20000)
+MAX_REBUILD_B64_BYTES: int = _env_int("MAX_REBUILD_MB", 16, min_val=1, max_val=48) * 1024 * 1024
+
+MAX_BATCH_SIZE: int = _env_int("MAX_BATCH_SIZE", 5, min_val=1, max_val=20)
+MAX_PENDING_JOBS: int = _env_int("MAX_PENDING_JOBS", 12, min_val=1, max_val=100)
+RATE_LIMIT_UPLOADS_PER_MIN: int = _env_int("RATE_LIMIT_UPLOADS_PER_MIN", 20, min_val=1, max_val=600)
+RATE_LIMIT_GENERATE_PER_MIN: int = _env_int("RATE_LIMIT_GENERATE_PER_MIN", 15, min_val=1, max_val=600)
+RATE_LIMIT_REBUILD_PER_MIN: int = _env_int("RATE_LIMIT_REBUILD_PER_MIN", 30, min_val=1, max_val=600)
+SSE_KEEPALIVE_SEC: float = 15.0
+
+PUBLIC_PROJECT_FILES: Set[str] = {
+    "source_framed.png",
+    "depth_preview.png",
+    "depth_editable.png",
+    "normal_preview.png",
+    "model.glb",
+    "subject_mask.png",
+    "face_skin_mask.png",
+    "hair_mask.png",
+    "clothing_mask.png",
+    "foliage_mask.png",
+}
 
 # Hugging Face cache discovery (reuses existing cached models automatically)
 HF_CACHE_HOME = Path(

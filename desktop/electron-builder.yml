@@ -1,0 +1,55 @@
+appId: com.kiran.ai3drelief
+productName: KIRAN AI 3D RELIEF
+copyright: Copyright © 2026 KIRAN AI 3D RELIEF
+
+directories:
+  output: release
+  buildResources: assets
+
+asar: true
+
+files:
+  - main.js
+  - preload.js
+  - splash.html
+  - assets/icon.ico
+  - assets/icon.png
+  - package.json
+  - "!build/**"
+  - "!release/**"
+  - "!pyinstaller/**"
+  - "!backend_entry.py"
+  - "!build_backend.ps1"
+  - "!*.log"
+
+extraResources:
+  - from: build/backend/KiranBackend
+    to: backend/KiranBackend
+    filter:
+      - "**/*"
+  - from: ../frontend/dist
+    to: frontend
+    filter:
+      - "**/*"
+  - from: ../README.md
+    to: README.md
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icon.ico
+  artifactName: KIRAN-AI-3D-RELIEF-Setup-x64.${ext}
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: KIRAN AI 3D RELIEF
+  deleteAppDataOnUninstall: false
+  uninstallDisplayName: KIRAN AI 3D RELIEF
+  artifactName: KIRAN-AI-3D-RELIEF-Setup-x64.${ext}

@@ -1,0 +1,23 @@
+{
+  "name": "kiran-ai-3d-relief-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "description": "KIRAN AI 3D RELIEF — Windows Desktop Shell (Electron + React + Local FastAPI AI)",
+  "main": "main.js",
+  "scripts": {
+    "dev": "concurrently -k -n vite,electron -c yellow,cyan \"npm --prefix ../frontend run dev\" \"wait-on http://127.0.0.1:5173 && electron . --dev\"",
+    "start": "electron .",
+    "start:dev": "electron . --dev",
+    "build:frontend": "npm --prefix ../frontend run build",
+    "build:backend": "powershell -ExecutionPolicy Bypass -File build_backend.ps1",
+    "build:installer": "electron-builder --win nsis --x64 --config electron-builder.yml",
+    "release": "npm run build:frontend && npm run build:backend && npm run build:installer",
+    "smoke": "electron . --smoke-test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0",
+    "wait-on": "^8.0.3"
+  }
+}

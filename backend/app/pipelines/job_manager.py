@@ -18,12 +18,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from ..config import PIPELINE_STAGES, QUALITY_PRESETS
+from ..config import MAX_IMAGE_PIXELS, MAX_REBUILD_B64_BYTES, PIPELINE_STAGES, QUALITY_PRESETS
 from ..storage import (
     create_project,
     get_project,
     get_upload,
-    project_dir,
+    resolve_existing_project_dir,
     update_project,
 )
 from .complete_photo_engine import run_complete_photo_relief_engine
@@ -62,6 +62,16 @@ class JobManager:
         with self._lock:
             self._cancel_flags[project_id] = True
         update_project(project_id, status="cancelled", current_stage="Cancelled by user")
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Gracefully stop background worker executor on application exit."""
+        with self._lock:
+            for pid in list(self._cancel_flags.keys()):
+                self._cancel_flags[pid] = True
+        try:
+            self._executor.shutdown(wait=wait, cancel_futures=True)
+        except Exception:
+            pass
 
     def _is_cancelled(self, project_id: str) -> bool:
         with self._lock:
@@ -246,7 +256,9 @@ class JobManager:
             # --- Stage 16: STL & Multi-Format Export ---
             t = time.perf_counter()
             _stage_cb("stage_16_export", "running", 0.4, "Exporting STL, OBJ, PLY, GLB, 16-bit Heightmap & Depth PNGs")
-            pdir = project_dir(project_id)
+            pdir = resolve_existing_project_dir(project_id)
+            if pdir is None:
+                raise RuntimeError("Project workspace missing")
             artifacts = export_all_artifacts(
                 pdir,
                 mesh,
@@ -302,7 +314,7 @@ class JobManager:
                 project_id,
                 status="failed",
                 current_stage="Failed",
-                error=str(exc),
+                error="Processing failed. Please retry or try a lower quality preset.",
                 stages=stages,
             )
             free_memory()
@@ -322,7 +334,9 @@ class JobManager:
         if proj["status"] != "completed":
             raise ValueError("Project must be completed before editing depth")
 
-        pdir = project_dir(project_id)
+        pdir = resolve_existing_project_dir(project_id)
+        if pdir is None:
+            raise ValueError("Project data directory missing")
         base_npy = pdir / "depth_base.npy"
         raw_npy = pdir / "depth_raw_ai.npy"
         if not base_npy.exists() or not raw_npy.exists():
@@ -332,13 +346,24 @@ class JobManager:
         raw_ai = np.load(str(raw_npy)).astype(np.float32)
         h, w = depth.shape[:2]
 
-        # If user brushed the canvas editor, load their edited PNG directly (same shape)
+        # If user brushed the canvas editor, load their edited PNG directly (bounded size)
         b64_png = edit_payload.get("edited_depth_png_b64")
         if b64_png:
+            if len(b64_png) > MAX_REBUILD_B64_BYTES:
+                raise ValueError("Edited depth map payload exceeds size limit")
             raw_b64 = b64_png.split(",", 1)[1] if "," in b64_png else b64_png
-            data = base64.b64decode(raw_b64)
-            img = Image.open(io.BytesIO(data)).convert("L")
-            arr = np.asarray(img, dtype=np.float32) / 255.0
+            try:
+                data = base64.b64decode(raw_b64, validate=True)
+                prev_max = Image.MAX_IMAGE_PIXELS
+                Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+                try:
+                    with Image.open(io.BytesIO(data)) as img:
+                        img_l = img.convert("L")
+                        arr = np.asarray(img_l, dtype=np.float32) / 255.0
+                finally:
+                    Image.MAX_IMAGE_PIXELS = prev_max
+            except Exception:
+                raise ValueError("Invalid edited depth map image")
             if arr.shape != (h, w):
                 arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_CUBIC)
             depth = np.clip(arr, 0.0, 1.0)

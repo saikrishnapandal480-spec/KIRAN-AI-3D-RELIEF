@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KIRAN AI 3D RELIEF</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        background: radial-gradient(circle at 50% 0%, rgba(195, 140, 57, 0.16), #07080a 62%);
+        color: #f1f5f9;
+        overflow: hidden;
+        user-select: none;
+      }
+      .shell {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 36px;
+        text-align: center;
+      }
+      .badge {
+        width: 60px;
+        height: 60px;
+        border-radius: 16px;
+        border: 1px solid rgba(232, 193, 121, 0.45);
+        background: linear-gradient(135deg, rgba(216, 166, 83, 0.25), rgba(13, 15, 20, 0.95));
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin-bottom: 20px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      }
+      .brand {
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        margin: 0;
+      }
+      .brand span {
+        color: #e8c179;
+      }
+      .subtitle {
+        margin-top: 6px;
+        font-size: 11px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: #94a3b8;
+      }
+      .spinner {
+        margin-top: 28px;
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        border: 2.5px solid rgba(232, 193, 121, 0.18);
+        border-top-color: #e8c179;
+        animation: spin 0.85s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .status {
+        margin-top: 16px;
+        font-size: 12.5px;
+        color: #cbd5e1;
+        max-width: 420px;
+        line-height: 1.5;
+      }
+      .error-box {
+        display: none;
+        margin-top: 22px;
+        padding: 14px 16px;
+        border-radius: 10px;
+        border: 1px solid rgba(244, 63, 94, 0.4);
+        background: rgba(136, 19, 55, 0.25);
+        color: #fecdd3;
+        font-size: 12px;
+        line-height: 1.5;
+        max-width: 460px;
+        word-break: break-word;
+      }
+      .actions {
+        display: none;
+        gap: 10px;
+        margin-top: 18px;
+      }
+      button {
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #171b24;
+        color: #f1f5f9;
+        border-radius: 8px;
+        padding: 8px 18px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        border: none;
+        color: #07080a;
+        background: linear-gradient(90deg, #c38c39, #f3d9a4);
+      }
+      button:hover {
+        filter: brightness(1.08);
+      }
+      .footer {
+        position: fixed;
+        bottom: 14px;
+        font-size: 10px;
+        color: #64748b;
+        letter-spacing: 0.08em;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="badge">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e8c179" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 2 2 7 12 12 22 7 12 2" />
+          <polyline points="2 17 12 22 22 17" />
+          <polyline points="2 12 12 17 22 12" />
+        </svg>
+      </div>
+      <h1 class="brand">KIRAN <span>AI</span> 3D RELIEF</h1>
+      <div class="subtitle">Local AI Bas-Relief &middot; CNC STL Studio</div>
+
+      <div id="spinner" class="spinner"></div>
+      <div id="status" class="status">Starting local AI backend engine&hellip;</div>
+      <div id="errorBox" class="error-box"></div>
+      <div id="actions" class="actions">
+        <button id="retryBtn" class="primary">Retry Startup</button>
+        <button id="closeBtn">Close</button>
+      </div>
+    </div>
+    <div class="footer">127.0.0.1:8000 &middot; Private Local Processing</div>
+
+    <script>
+      const statusEl = document.getElementById('status');
+      const spinnerEl = document.getElementById('spinner');
+      const errorBox = document.getElementById('errorBox');
+      const actions = document.getElementById('actions');
+      const retryBtn = document.getElementById('retryBtn');
+      const closeBtn = document.getElementById('closeBtn');
+
+      function applyState(state) {
+        if (!state) return;
+        statusEl.textContent = state.message || 'Starting...';
+        if (state.phase === 'error') {
+          spinnerEl.style.display = 'none';
+          errorBox.style.display = 'block';
+          errorBox.textContent = state.error || 'Unknown startup error.';
+          actions.style.display = 'flex';
+        } else {
+          spinnerEl.style.display = 'block';
+          errorBox.style.display = 'none';
+          actions.style.display = 'none';
+        }
+      }
+
+      if (window.kiranDesktop) {
+        window.kiranDesktop.getStatus().then(applyState).catch(() => {});
+        window.kiranDesktop.onStatus(applyState);
+        retryBtn.addEventListener('click', () => window.kiranDesktop.retryStartup());
+        closeBtn.addEventListener('click', () => window.kiranDesktop.closeApp());
+      }
+    </script>
+  </body>
+</html>

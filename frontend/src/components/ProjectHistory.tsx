@@ -7,10 +7,17 @@ interface ProjectHistoryProps {
   projects: ProjectSummary[];
   onOpen: (id: string) => void;
   onDelete: (id: string) => Promise<void>;
+  onDownloadLocal?: (projectId: string, fmt: 'stl') => Promise<void>;
   onRefresh: () => void;
 }
 
-export function ProjectHistory({ projects, onOpen, onDelete, onRefresh }: ProjectHistoryProps) {
+export function ProjectHistory({
+  projects,
+  onOpen,
+  onDelete,
+  onDownloadLocal,
+  onRefresh,
+}: ProjectHistoryProps) {
   const [filter, setFilter] = useState<'all' | 'face' | 'complete'>('all');
 
   const items = projects.filter((p) => (filter === 'all' ? true : p.engine === filter));
@@ -123,8 +130,14 @@ export function ProjectHistory({ projects, onOpen, onDelete, onRefresh }: Projec
                     <a
                       href={api.downloadUrl(p.id, 'stl')}
                       download
+                      onClick={(e) => {
+                        if (onDownloadLocal) {
+                          e.preventDefault();
+                          onDownloadLocal(p.id, 'stl');
+                        }
+                      }}
                       className="rounded-lg border border-white/[0.1] p-1.5 text-slate-300 hover:border-bronze-400/40 hover:text-bronze-200"
-                      title="Download STL"
+                      title="Download STL (local browser copy when saved)"
                     >
                       <Download className="h-3.5 w-3.5" />
                     </a>

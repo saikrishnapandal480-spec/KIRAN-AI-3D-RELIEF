@@ -358,6 +358,27 @@ def estimate_depth_ai(
     chosen_model = select_best_depth_model(requested_model, prefer_quality=quality)
     fallback_note = ""
 
+    # Explicitly inform users whenever a lower-quality model is selected instead of the requested/preferred model
+    preferred_for_quality = "depth-anything-v2-small-onnx" if quality == "draft" else "depth-anything-v2-large-onnx"
+    if requested_model and requested_model != "auto" and requested_model in MODEL_REGISTRY and chosen_model != requested_model:
+        fallback_note = (
+            f"Requested model '{MODEL_REGISTRY[requested_model]['name']}' is not installed locally; "
+            f"using '{MODEL_REGISTRY[chosen_model]['name']}' instead. "
+            "Install the requested weights into KIRAN_MODELS_DIR or Hugging Face cache for full fidelity."
+        )
+        logger.warning(fallback_note)
+        if progress_cb:
+            progress_cb(0.12, f"Notice: {fallback_note}")
+    elif quality in ("high", "ultra", "maximum") and chosen_model != preferred_for_quality:
+        fallback_note = (
+            f"Preset '{quality}' prefers '{MODEL_REGISTRY[preferred_for_quality]['name']}', which is not installed locally. "
+            f"Using lower-capacity model '{MODEL_REGISTRY[chosen_model]['name']}' instead (no silent downgrade). "
+            "Install Depth Anything V2 Large weights into KIRAN_MODELS_DIR or Hugging Face cache for maximum quality."
+        )
+        logger.warning(fallback_note)
+        if progress_cb:
+            progress_cb(0.12, f"Notice: {fallback_note}")
+
     def _run_with_recovery(mid: str, img: np.ndarray, size: int) -> Tuple[np.ndarray, Dict[str, Any]]:
         nonlocal fallback_note
         try:

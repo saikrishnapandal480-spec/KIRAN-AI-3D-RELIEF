@@ -1,0 +1,156 @@
+name: Windows Desktop Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Create Python virtual environment and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+          .\.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3 pytest httpx
+
+      - name: Install frontend and desktop dependencies
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          npm --prefix desktop ci
+
+      - name: Run frontend tests and production build
+        shell: pwsh
+        run: |
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
+      - name: Run isolated backend security tests (desktop backend; excludes gitignored test_photos acceptance suite)
+        shell: pwsh
+        env:
+          KIRAN_DATA_DIR: ${{ runner.temp }}\kiran_ci_test_data
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:KIRAN_DATA_DIR | Out-Null
+          .\.venv\Scripts\python.exe -m pytest backend/tests/test_security_deployment.py -v
+
+      - name: Download & package Apache-2.0 Depth Anything V2 Small model pack
+        shell: pwsh
+        env:
+          CI_MODELS_DIR: ${{ runner.temp }}\kiran_packaged_models
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:CI_MODELS_DIR | Out-Null
+          New-Item -ItemType Directory -Force -Path "desktop\release" | Out-Null
+          .\.venv\Scripts\python.exe -c "
+          import os, shutil, zipfile
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+          snap = Path(snapshot_download('onnx-community/depth-anything-v2-small', allow_patterns=['onnx/model.onnx']))
+          onnx_file = snap / 'onnx' / 'model.onnx'
+          # Copy into KIRAN_MODELS_DIR layout so packaged backend discovers it from KIRAN_MODELS_DIR
+          target = Path(os.environ['CI_MODELS_DIR']) / 'onnx-community--depth-anything-v2-small' / 'onnx' / 'model.onnx'
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(onnx_file, target)
+          readme = 'KIRAN AI 3D RELIEF — Apache-2.0 Model Pack\nExtract into %LOCALAPPDATA%\\KiranAI3DRelief\\models\\\nContains: onnx-community/depth-anything-v2-small (Apache-2.0)\nNote: depth-anything-v2-large (CC-BY-NC-4.0) is NOT redistributed.\n'
+          lic = 'Apache License, Version 2.0\nhttp://www.apache.org/licenses/LICENSE-2.0\nModel: onnx-community/depth-anything-v2-small\n'
+          out = Path('desktop/release/KIRAN-AI-3D-RELIEF-Models-x64.zip')
+          with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              zf.write(onnx_file, 'onnx-community--depth-anything-v2-small/onnx/model.onnx')
+              zf.writestr('MODELS-README.md', readme)
+              zf.writestr('LICENSE-APACHE-2.0.txt', lic)
+          print('Packaged:', out, out.stat().st_size, 'bytes')
+          "
+
+      - name: Build PyInstaller onedir backend (KiranBackend.exe)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File desktop\build_backend.ps1
+
+      - name: Verify PACKAGED KiranBackend.exe (real Engine A, Engine B, SSE, Rebuild, all exports & shutdown)
+        shell: pwsh
+        env:
+          KIRAN_BACKEND_EXE: ${{ github.workspace }}\desktop\build\backend\KiranBackend\KiranBackend.exe
+          KIRAN_DATA_DIR: ${{ runner.temp }}\kiran_packaged_verify_data
+          KIRAN_MODELS_DIR: ${{ runner.temp }}\kiran_packaged_models
+        run: |
+          .\.venv\Scripts\python.exe desktop\verify_packaged_backend.py
+
+      - name: Build Windows NSIS installer (optional Authenticode signing via CI secrets)
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: |
+          if ($env:WIN_CSC_LINK -and $env:WIN_CSC_KEY_PASSWORD) {
+            Write-Host "Authenticode certificate secrets detected — signing enabled."
+            $env:CSC_LINK = $env:WIN_CSC_LINK
+            $env:CSC_KEY_PASSWORD = $env:WIN_CSC_KEY_PASSWORD
+          } else {
+            Write-Host "No Authenticode certificate secrets configured — building unsigned NSIS installer."
+            $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+          }
+          npm --prefix desktop run build:installer
+
+      - name: Verify release artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $exe = "desktop\release\KIRAN-AI-3D-RELIEF-Setup-x64.exe"
+          $zip = "desktop\release\KIRAN-AI-3D-RELIEF-Models-x64.zip"
+          if (-not (Test-Path $exe)) { throw "Missing installer: $exe" }
+          if (-not (Test-Path $zip)) { throw "Missing model pack: $zip" }
+          $exeMB = [math]::Round((Get-Item $exe).Length / 1MB, 1)
+          $zipMB = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          Write-Host "Installer size: $exeMB MB | Model pack size: $zipMB MB"
+          if ($exeMB -lt 50) { throw "Installer looks incomplete ($exeMB MB < 50 MB)!" }
+          if ($zipMB -lt 50) { throw "Model pack looks incomplete ($zipMB MB < 50 MB)!" }
+          $files = @((Get-Item $exe), (Get-Item $zip)) | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path "desktop\release\SHA256SUMS.txt" -Value $lines -Encoding ASCII
+          Get-Content "desktop\release\SHA256SUMS.txt"
+
+      - name: Install NSIS app into isolated directory & run two consecutive smoke tests
+        shell: pwsh
+        env:
+          KIRAN_MODELS_DIR: ${{ runner.temp }}\kiran_packaged_models
+        run: |
+          powershell -ExecutionPolicy Bypass -File desktop\verify_installed_app.ps1
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiran-ai-3d-relief-windows-x64
+          retention-days: 30
+          path: |
+            desktop/release/KIRAN-AI-3D-RELIEF-Setup-x64.exe
+            desktop/release/KIRAN-AI-3D-RELIEF-Models-x64.zip
+            desktop/release/SHA256SUMS.txt
+          if-no-files-found: error

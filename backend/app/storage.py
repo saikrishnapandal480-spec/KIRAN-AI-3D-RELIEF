@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -14,6 +15,20 @@ from typing import Any, Dict, List, Optional
 from .config import DB_PATH, PROJECTS_DIR, UPLOADS_DIR
 
 _LOCK = threading.Lock()
+_SAFE_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+
+
+def is_valid_id(value: str) -> bool:
+    """Strictly validate hex upload/project IDs to prevent path traversal or directory spam."""
+    return bool(value and _SAFE_ID_RE.fullmatch(value))
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _now_iso() -> str:
@@ -140,9 +155,36 @@ def get_upload(upload_id: str) -> Optional[Dict[str, Any]]:
 
 
 def project_dir(project_id: str) -> Path:
-    d = PROJECTS_DIR / project_id
+    if not is_valid_id(project_id):
+        raise ValueError("Invalid project ID")
+    d = (PROJECTS_DIR / project_id).resolve()
+    if not _is_within(d, PROJECTS_DIR):
+        raise ValueError("Invalid project path")
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def resolve_existing_project_dir(project_id: str) -> Optional[Path]:
+    """Resolve an existing project folder safely without creating new directories."""
+    if not is_valid_id(project_id):
+        return None
+    d = (PROJECTS_DIR / project_id).resolve()
+    if not _is_within(d, PROJECTS_DIR) or not d.is_dir():
+        return None
+    return d
+
+
+def count_active_jobs() -> int:
+    with _LOCK:
+        conn = _connect()
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM projects WHERE status IN ('queued', 'processing')"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
 
 
 def create_project(
@@ -262,6 +304,8 @@ def list_projects(limit: int = 100) -> List[Dict[str, Any]]:
 
 
 def delete_project(project_id: str) -> bool:
+    if not is_valid_id(project_id):
+        return False
     with _LOCK:
         conn = _connect()
         try:
@@ -270,13 +314,15 @@ def delete_project(project_id: str) -> bool:
             deleted = cur.rowcount > 0
         finally:
             conn.close()
-    pdir = PROJECTS_DIR / project_id
-    if pdir.exists():
+    pdir = resolve_existing_project_dir(project_id)
+    if pdir is not None:
         shutil.rmtree(pdir, ignore_errors=True)
     return deleted
 
 
 def delete_upload_if_unused(upload_id: str) -> None:
+    if not is_valid_id(upload_id):
+        return
     with _LOCK:
         conn = _connect()
         try:
@@ -286,8 +332,8 @@ def delete_upload_if_unused(upload_id: str) -> None:
             if count == 0:
                 row = conn.execute("SELECT path FROM uploads WHERE id = ?", (upload_id,)).fetchone()
                 if row:
-                    p = Path(row["path"])
-                    if p.exists() and UPLOADS_DIR in p.parents:
+                    p = Path(row["path"]).resolve()
+                    if p.is_file() and _is_within(p, UPLOADS_DIR):
                         p.unlink(missing_ok=True)
                 conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
                 conn.commit()

@@ -6,11 +6,19 @@ interface ModelHubModalProps {
   open: boolean;
   onClose: () => void;
   models: ModelInfo[];
+  downloadsEnabled: boolean;
   hardware: HardwareStatus | null;
   onDownload: (modelId: string) => Promise<void>;
 }
 
-export function ModelHubModal({ open, onClose, models, hardware, onDownload }: ModelHubModalProps) {
+export function ModelHubModal({
+  open,
+  onClose,
+  models,
+  downloadsEnabled,
+  hardware,
+  onDownload,
+}: ModelHubModalProps) {
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -35,7 +43,11 @@ export function ModelHubModal({ open, onClose, models, hardware, onDownload }: M
           <div>
             <h2 className="font-display text-base font-bold text-white">AI Foundation Model Hub</h2>
             <p className="text-xs text-slate-400">
-              Hardware: {hardware?.device?.toUpperCase()} · {hardware?.ram_total_gb} GB RAM · ONNX providers: {hardware?.onnx_providers?.join(', ')}
+              Compute: {hardware?.device?.toUpperCase() || 'UNKNOWN'}
+              {hardware?.ram_total_gb ? ` · ${hardware.ram_total_gb} GB RAM` : ''}
+              {hardware?.onnx_providers?.length
+                ? ` · ONNX providers: ${hardware.onnx_providers.join(', ')}`
+                : ''}
             </p>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-white/[0.06] hover:text-white">
@@ -89,6 +101,13 @@ export function ModelHubModal({ open, onClose, models, hardware, onDownload }: M
                   {m.available_local ? (
                     <span className="inline-block rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300">
                       Ready
+                    </span>
+                  ) : !downloadsEnabled ? (
+                    <span
+                      className="inline-block rounded-lg border border-white/[0.1] bg-obsidian-900 px-3 py-1.5 text-[11px] font-medium text-slate-400"
+                      title="Public model downloads are disabled on this backend. Download locally with scripts/download_models.py."
+                    >
+                      Server Managed
                     </span>
                   ) : (
                     <button

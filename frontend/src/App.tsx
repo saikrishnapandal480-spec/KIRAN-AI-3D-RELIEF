@@ -1,6 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Sliders, Wrench, ShieldCheck, Download, Columns2, AlertCircle, X } from 'lucide-react';
 import { api } from './api/client';
+import {
+  ObjectUrlRegistry,
+  deleteProject as deleteLocalProject,
+  downloadLocalArtifact,
+  initializeLocalDatabase,
+  loadLocalProjectHistory,
+  openLocalProject,
+  persistCompletedProjectLocally,
+  persistLocalUpload,
+  recordLocalJobProgress,
+  recordLocalJobStart,
+  refreshLocalStorageStatus,
+  requestPersistentStorage,
+  type LocalArtifactKind,
+  type LocalStorageStatus,
+} from './storage';
 import { CNCPanel } from './components/CNCPanel';
 import { DepthEditor } from './components/DepthEditor';
 import { ExportPanel } from './components/ExportPanel';
@@ -85,6 +101,7 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('relief');
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [downloadsEnabled, setDownloadsEnabled] = useState(false);
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
 
   const [uploads, setUploads] = useState<UploadRecord[]>([]);
@@ -100,19 +117,40 @@ export default function App() {
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
   const [siblingProject, setSiblingProject] = useState<ProjectDetail | null>(null);
   const [history, setHistory] = useState<ProjectSummary[]>([]);
+  const [storageStatus, setStorageStatus] = useState<LocalStorageStatus | null>(null);
 
   const [generating, setGenerating] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
   const unsubsRef = useRef<Record<string, () => void>>({});
+  const urlRegistryRef = useRef<ObjectUrlRegistry>(new ObjectUrlRegistry());
+
+  const refreshStorageStatus = useCallback(async () => {
+    const status = await refreshLocalStorageStatus();
+    setStorageStatus(status);
+  }, []);
 
   const refreshHistory = useCallback(async () => {
+    let localItems: ProjectSummary[] = [];
+    try {
+      localItems = await loadLocalProjectHistory(urlRegistryRef.current);
+    } catch {
+      // Local storage unavailable; status indicator surfaces the error
+    }
+
+    let remoteItems: ProjectSummary[] = [];
     try {
       const res = await api.listProjects();
-      setHistory(res.projects);
+      remoteItems = res.projects;
     } catch {
-      // Backend may be warming up
+      // Backend may be offline — local IndexedDB history still renders!
     }
+
+    // Local-first merge: keep local IndexedDB records ahead of remote summaries
+    const seen = new Set(localItems.map((p) => p.id));
+    const merged = [...localItems, ...remoteItems.filter((p) => !seen.has(p.id))];
+    merged.sort((a, b) => (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at));
+    setHistory(merged);
   }, []);
 
   const refreshSystem = useCallback(async () => {
@@ -120,22 +158,28 @@ export default function App() {
       const [hw, mod] = await Promise.all([api.getHardware(), api.getModels()]);
       setHardware(hw);
       setModels(mod.models);
+      setDownloadsEnabled(Boolean(mod.downloads_enabled));
       setSettings((prev) => ({
         ...prev,
         quality: hw.recommended_quality || prev.quality,
       }));
     } catch (e: any) {
       setToastError(
-        `Cannot connect to KIRAN AI backend (${e?.message || 'offline'}). Start the FastAPI server on port 8000.`
+        `Cannot connect to KIRAN AI backend (${e?.message || 'offline'}). Saved local browser projects remain available in History.`
       );
     }
   }, []);
 
   useEffect(() => {
+    const registry = urlRegistryRef.current;
+    initializeLocalDatabase().then((status) => {
+      setStorageStatus(status);
+      refreshHistory();
+    });
     refreshSystem();
-    refreshHistory();
     return () => {
       Object.values(unsubsRef.current).forEach((fn) => fn());
+      registry.revokeAll();
     };
   }, [refreshSystem, refreshHistory]);
 
@@ -149,18 +193,46 @@ export default function App() {
             const exists = prev.some((x) => x.id === updated.id);
             return exists ? prev.map((x) => (x.id === updated.id ? updated : x)) : [...prev, updated];
           });
+
           if (updated.status === 'completed') {
-            refreshHistory();
-            setActiveProject((curr) => {
-              if (!curr || curr.id === updated.id) {
-                setGeometry(updated.geometry);
-                setCnc(updated.cnc);
-                return updated;
-              }
-              if (curr.upload_id === updated.upload_id && curr.engine !== updated.engine) {
-                setSiblingProject(updated);
-              }
-              return curr;
+            persistCompletedProjectLocally(updated, fetch, 'generate')
+              .then(async () => {
+                await refreshStorageStatus();
+                await refreshHistory();
+                const hydrated =
+                  (await openLocalProject(updated.id, urlRegistryRef.current)) || updated;
+                setActiveProject((curr) => {
+                  if (!curr || curr.id === hydrated.id) {
+                    setGeometry(hydrated.geometry);
+                    setCnc(hydrated.cnc);
+                    return hydrated;
+                  }
+                  if (curr.upload_id === hydrated.upload_id && curr.engine !== hydrated.engine) {
+                    setSiblingProject(hydrated);
+                  }
+                  return curr;
+                });
+              })
+              .catch((err: any) => {
+                // Never claim saved when Blob download or IndexedDB write fails
+                setToastError(
+                  `Generated successfully, but failed to save locally in browser storage: ${
+                    err?.message || 'Storage error'
+                  }. Existing saved projects were preserved.`
+                );
+                refreshHistory();
+                setActiveProject((curr) => {
+                  if (!curr || curr.id === updated.id) {
+                    setGeometry(updated.geometry);
+                    setCnc(updated.cnc);
+                    return updated;
+                  }
+                  return curr;
+                });
+              });
+          } else {
+            recordLocalJobProgress(updated).catch(() => {
+              // Non-fatal during intermediate SSE progress ticks
             });
           }
         },
@@ -171,7 +243,7 @@ export default function App() {
       );
       unsubsRef.current[proj.id] = unsub;
     },
-    [refreshHistory]
+    [refreshHistory, refreshStorageStatus]
   );
 
   const handleFilesUploaded = async (files: File[]) => {
@@ -181,8 +253,20 @@ export default function App() {
       const uploaded: UploadRecord[] = [];
       for (const f of files) {
         const rec = await api.uploadPhoto(f);
-        uploaded.push(rec);
+        try {
+          await persistLocalUpload(f, rec);
+          const localPreviewUrl = urlRegistryRef.current.create(`upload:${rec.id}`, f);
+          uploaded.push({ ...rec, url: localPreviewUrl });
+        } catch (storageErr: any) {
+          setToastError(
+            `Photo uploaded for processing, but could not be saved locally in browser storage: ${
+              storageErr?.message || 'Storage quota error'
+            }`
+          );
+          uploaded.push(rec);
+        }
       }
+      await refreshStorageStatus();
       setUploads((prev) => [...prev, ...uploaded]);
       const latest = uploaded[uploaded.length - 1];
       setActiveUploadId(latest.id);
@@ -214,7 +298,19 @@ export default function App() {
         cnc,
       });
       setTrackedJobs(res.projects);
-      res.projects.forEach((p) => watchJob(p));
+      for (const p of res.projects) {
+        try {
+          await recordLocalJobStart(p);
+        } catch (storageErr: any) {
+          setToastError(
+            `Job started, but local browser metadata could not be saved: ${
+              storageErr?.message || 'Storage error'
+            }`
+          );
+        }
+        watchJob(p);
+      }
+      refreshStorageStatus();
     } catch (e: any) {
       setToastError(e?.message || 'Failed to launch AI relief pipeline');
     } finally {
@@ -234,8 +330,12 @@ export default function App() {
         cnc,
       });
       setTrackedJobs(res.projects.slice(0, 4));
-      res.projects.forEach((p) => watchJob(p));
+      for (const p of res.projects) {
+        recordLocalJobStart(p).catch(() => {});
+        watchJob(p);
+      }
       refreshHistory();
+      refreshStorageStatus();
     } catch (e: any) {
       setToastError(e?.message || 'Batch submission failed');
     } finally {
@@ -245,18 +345,26 @@ export default function App() {
 
   const openProjectById = async (id: string) => {
     try {
-      const detail = await api.getProject(id);
+      // Local-first: reopen directly from IndexedDB Blob storage with zero backend requests
+      const localDetail = await openLocalProject(id, urlRegistryRef.current).catch(() => null);
+      const detail = localDetail || (await api.getProject(id));
+
       setActiveProject(detail);
       setGeometry(detail.geometry);
       setCnc(detail.cnc);
       setMaterial(detail.cnc.material || 'teak');
 
-      // Find paired Engine A / Engine B model from the same photo for 1-click compare!
+      // Find paired Engine A / Engine B model from the same photo for 1-click compare
       const pair = history.find(
         (h) => h.upload_id === detail.upload_id && h.engine !== detail.engine && h.status === 'completed'
       );
       if (pair) {
-        api.getProject(pair.id).then(setSiblingProject).catch(() => setSiblingProject(null));
+        const localPair = await openLocalProject(pair.id, urlRegistryRef.current).catch(() => null);
+        if (localPair) {
+          setSiblingProject(localPair);
+        } else {
+          api.getProject(pair.id).then(setSiblingProject).catch(() => setSiblingProject(null));
+        }
       } else {
         setSiblingProject(null);
       }
@@ -282,14 +390,57 @@ export default function App() {
         geometry,
         cnc,
       });
-      setActiveProject(updated);
-      setGeometry(updated.geometry);
-      setCnc(updated.cnc);
+      try {
+        await persistCompletedProjectLocally(updated, fetch, 'rebuild');
+        await refreshStorageStatus();
+        const hydrated =
+          (await openLocalProject(updated.id, urlRegistryRef.current)) || updated;
+        setActiveProject(hydrated);
+        setGeometry(hydrated.geometry);
+        setCnc(hydrated.cnc);
+      } catch (storageErr: any) {
+        setToastError(
+          `Rebuilt on backend, but failed to save updated files locally: ${
+            storageErr?.message || 'Storage error'
+          }`
+        );
+        setActiveProject(updated);
+        setGeometry(updated.geometry);
+        setCnc(updated.cnc);
+      }
       refreshHistory();
     } catch (e: any) {
       setToastError(e?.message || 'Rebuild failed');
     } finally {
       setRebuilding(false);
+    }
+  };
+
+  const handleDownloadArtifact = async (projectId: string, fmt: LocalArtifactKind) => {
+    try {
+      const localResult = await downloadLocalArtifact(projectId, fmt);
+      if (localResult) return;
+    } catch (err: any) {
+      setToastError(`Local download failed: ${err?.message || 'Storage error'}`);
+      return;
+    }
+    // Fallback to backend download URL only if artifact isn't stored locally
+    const url = api.downloadUrl(projectId, fmt as any);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleRequestPersist = async () => {
+    const granted = await requestPersistentStorage();
+    await refreshStorageStatus();
+    if (!granted) {
+      setToastError(
+        'Browser did not grant persistent storage permission. Your projects remain saved locally, though the browser may evict data under low disk space.'
+      );
     }
   };
 
@@ -317,6 +468,8 @@ export default function App() {
         activeTab={tab}
         onSelectTab={setTab}
         hardware={hardware}
+        storageStatus={storageStatus}
+        onRequestPersist={handleRequestPersist}
         onOpenModels={() => setModelsModalOpen(true)}
         hasActiveProject={Boolean(activeProject)}
         runningCount={runningCount}
@@ -468,7 +621,12 @@ export default function App() {
                       />
                     )}
                     {inspectorTab === 'quality' && <QualityReportView report={activeProject.report} />}
-                    {inspectorTab === 'export' && <ExportPanel project={activeProject} />}
+                    {inspectorTab === 'export' && (
+                      <ExportPanel
+                        project={activeProject}
+                        onDownloadLocal={handleDownloadArtifact}
+                      />
+                    )}
                   </div>
                 </div>
               </div>
@@ -480,11 +638,23 @@ export default function App() {
           <ProjectHistory
             projects={history}
             onOpen={openProjectById}
+            onDownloadLocal={handleDownloadArtifact}
             onDelete={async (id) => {
-              await api.deleteProject(id);
+              // Delete strictly the selected project locally & revoke only its preview URLs
+              try {
+                await deleteLocalProject(id);
+                urlRegistryRef.current.revokeGroup(`proj:${id}:`);
+                urlRegistryRef.current.revokeGroup(`hist:${id}:`);
+              } catch (err: any) {
+                setToastError(`Failed to delete local project: ${err?.message || 'Storage error'}`);
+              }
+              api.deleteProject(id).catch(() => {
+                // Local deletion still succeeds even when backend is offline
+              });
               if (activeProject?.id === id) setActiveProject(null);
               if (siblingProject?.id === id) setSiblingProject(null);
-              refreshHistory();
+              await refreshStorageStatus();
+              await refreshHistory();
             }}
             onRefresh={refreshHistory}
           />
@@ -510,6 +680,7 @@ export default function App() {
         open={modelsModalOpen}
         onClose={() => setModelsModalOpen(false)}
         models={models}
+        downloadsEnabled={downloadsEnabled}
         hardware={hardware}
         onDownload={async (id) => {
           await api.downloadModel(id);

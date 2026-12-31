@@ -15,14 +15,37 @@ def _pkg_installed(name: str) -> bool:
 
 def resolve_local_hf_snapshot(repo_id: str, expected_subpath: Optional[str] = None) -> Optional[Path]:
     """Locate a cached Hugging Face model snapshot without touching the network."""
-    # Check local project models folder first
     slug = repo_id.replace("/", "--")
-    custom_dir = MODELS_DIR / slug
-    if custom_dir.exists():
-        if expected_subpath is None or (custom_dir / expected_subpath).exists():
-            return custom_dir
 
-    # Check standard HF Hub cache
+    def _matches(snap: Path) -> bool:
+        if expected_subpath:
+            target = snap / expected_subpath
+            return target.is_file() and target.stat().st_size > 1024
+        return any(
+            snap.rglob(pat)
+            for pat in ("*.safetensors", "*.bin", "*.onnx", "*.pt", "*.pth")
+        )
+
+    # 1. Check configured KIRAN_MODELS_DIR / DATA_DIR/models (supports multiple layouts)
+    candidates = [
+        MODELS_DIR / slug,
+        MODELS_DIR / f"models--{slug}",
+    ]
+    for custom_dir in candidates:
+        if custom_dir.is_dir():
+            if _matches(custom_dir):
+                return custom_dir
+            snap_root = custom_dir / "snapshots"
+            if snap_root.is_dir():
+                for snap in sorted(
+                    (p for p in snap_root.iterdir() if p.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                ):
+                    if _matches(snap):
+                        return snap
+
+    # 2. Check standard Hugging Face Hub cache (reuses developer/user cache without redownloading)
     hub_dir = HF_HUB_CACHE / f"models--{slug}" / "snapshots"
     if not hub_dir.exists():
         return None
@@ -32,18 +55,8 @@ def resolve_local_hf_snapshot(repo_id: str, expected_subpath: Optional[str] = No
         reverse=True,
     )
     for snap in snapshots:
-        if expected_subpath:
-            target = snap / expected_subpath
-            if target.exists() and target.stat().st_size > 1024:
-                return snap
-        else:
-            # Check that at least one model weight file exists
-            has_weight = any(
-                snap.rglob(pat)
-                for pat in ("*.safetensors", "*.bin", "*.onnx", "*.pt", "*.pth")
-            )
-            if has_weight:
-                return snap
+        if _matches(snap):
+            return snap
     return None
 
 
@@ -109,6 +122,16 @@ def list_all_models() -> List[Dict[str, Any]]:
     return [get_model_status(mid) for mid in MODEL_REGISTRY]
 
 
+def list_public_models() -> List[Dict[str, Any]]:
+    """Return model metadata safe for public APIs (never leaks local filesystem paths)."""
+    items: List[Dict[str, Any]] = []
+    for mid in MODEL_REGISTRY:
+        info = get_model_status(mid)
+        info.pop("local_path", None)
+        items.append(info)
+    return items
+
+
 def select_best_depth_model(requested: str = "auto", prefer_quality: str = "high") -> str:
     """
     Pick the highest-performing actually-available AI depth model.
@@ -153,7 +176,9 @@ def select_best_depth_model(requested: str = "auto", prefer_quality: str = "high
             return mid
 
     raise RuntimeError(
-        "No AI depth estimation runtime is installed. Install onnxruntime and/or torch+transformers."
+        "Required AI depth model weights were not found locally. "
+        "Install the model pack into your KIRAN_MODELS_DIR folder or Hugging Face cache "
+        "(onnx-community/depth-anything-v2-large or onnx-community/depth-anything-v2-small)."
     )
 
 
