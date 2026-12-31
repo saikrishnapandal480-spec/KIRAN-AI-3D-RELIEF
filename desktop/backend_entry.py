@@ -33,12 +33,16 @@ def main() -> None:
     multiprocessing.freeze_support()
     _bootstrap_paths()
 
-    # Enforce safe local-only defaults (caller/Electron may override ALLOWED_ORIGINS, KIRAN_DATA_DIR, etc.)
+    # Enforce safe local-only defaults (caller/Electron may override ALLOWED_ORIGINS, KIRAN_DATA_DIR, KIRAN_PORT, etc.)
     host = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
     if host not in ("127.0.0.1", "localhost", "::1"):
         host = "127.0.0.1"
+
+    raw_port = (os.environ.get("KIRAN_PORT") or os.environ.get("PORT") or "8000").strip()
     try:
-        port = int(os.environ.get("PORT", "8000"))
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("port out of range")
     except ValueError:
         port = 8000
 

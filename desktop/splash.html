@@ -149,7 +149,7 @@
         <button id="closeBtn">Close</button>
       </div>
     </div>
-    <div class="footer">127.0.0.1:8000 &middot; Private Local Processing</div>
+    <div id="footer" class="footer">127.0.0.1 &middot; Private Local Processing</div>
 
     <script>
       const statusEl = document.getElementById('status');
@@ -158,10 +158,14 @@
       const actions = document.getElementById('actions');
       const retryBtn = document.getElementById('retryBtn');
       const closeBtn = document.getElementById('closeBtn');
+      const footerEl = document.getElementById('footer');
 
       function applyState(state) {
         if (!state) return;
         statusEl.textContent = state.message || 'Starting...';
+        if (footerEl && state.apiBaseUrl) {
+          footerEl.textContent = state.apiBaseUrl.replace(/^https?:\/\//, '') + ' \u00b7 Private Local Processing';
+        }
         if (state.phase === 'error') {
           spinnerEl.style.display = 'none';
           errorBox.style.display = 'block';

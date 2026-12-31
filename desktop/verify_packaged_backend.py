@@ -87,8 +87,11 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+BACKEND_PORT = int(os.environ.get("KIRAN_PORT", os.environ.get("PORT", "8000")))
+
+
 def _req_json(method: str, path: str, data: dict | None = None, timeout: int = 60) -> dict:
-    url = f"http://127.0.0.1:8000{path}"
+    url = f"http://127.0.0.1:{BACKEND_PORT}{path}"
     body = json.dumps(data).encode("utf-8") if data is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -105,7 +108,7 @@ def _upload_file(photo_path: Path) -> str:
         f"Content-Type: image/png\r\n\r\n"
     ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
     req = urllib.request.Request(
-        "http://127.0.0.1:8000/api/uploads",
+        f"http://127.0.0.1:{BACKEND_PORT}/api/uploads",
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
@@ -160,7 +163,8 @@ def main() -> None:
     env["KIRAN_MODELS_DIR"] = str(models_dir)
     env["ALLOWED_ORIGINS"] = "app://kiran-relief"
     env["HOST"] = "127.0.0.1"
-    env["PORT"] = "8000"
+    env["PORT"] = str(BACKEND_PORT)
+    env["KIRAN_PORT"] = str(BACKEND_PORT)
     env["ENABLE_PUBLIC_MODEL_DOWNLOADS"] = "false"
     env["EXPOSE_HARDWARE_DETAILS"] = "false"
     env["TRUST_PROXY_HEADERS"] = "false"
@@ -223,7 +227,7 @@ def main() -> None:
             print(f"PACKAGED ENGINE B PASSED in {elapsed_b:.1f}s (stages_seen={stages_b})")
 
             # 5. Live SSE check
-            with urllib.request.urlopen(f"http://127.0.0.1:8000/api/projects/{pid_a}/events", timeout=10) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{BACKEND_PORT}/api/projects/{pid_a}/events", timeout=10) as resp:
                 ct = resp.headers.get("Content-Type", "")
                 chunk = resp.read(256).decode("utf-8", errors="replace")
                 if "text/event-stream" not in ct or "data:" not in chunk:
@@ -241,7 +245,7 @@ def main() -> None:
 
             # 7. Export & validate all formats
             for fmt in ("stl", "obj", "ply", "glb", "heightmap", "depth", "depth_raw"):
-                url = f"http://127.0.0.1:8000/api/projects/{pid_a}/download/{fmt}"
+                url = f"http://127.0.0.1:{BACKEND_PORT}/api/projects/{pid_a}/download/{fmt}"
                 with urllib.request.urlopen(url, timeout=60) as resp:
                     blob = resp.read()
                 ext = "png" if fmt in ("heightmap", "depth", "depth_raw") else fmt
@@ -268,9 +272,9 @@ def main() -> None:
                 except subprocess.TimeoutExpired:
                     proc.kill()
             time.sleep(0.5)
-            if _port_open("127.0.0.1", 8000):
-                raise SystemExit("Port 8000 remained open after packaged backend shutdown!")
-            print("PACKAGED SHUTDOWN PASSED: port 8000 is free.")
+            if _port_open("127.0.0.1", BACKEND_PORT):
+                raise SystemExit(f"Port {BACKEND_PORT} remained open after packaged backend shutdown!")
+            print(f"PACKAGED SHUTDOWN PASSED: port {BACKEND_PORT} is free.")
 
 
 if __name__ == "__main__":

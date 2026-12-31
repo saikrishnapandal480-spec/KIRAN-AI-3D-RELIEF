@@ -2,7 +2,12 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-const API_BASE_URL = 'http://127.0.0.1:8000';
+const API_ARG_PREFIX = '--kiran-api-url=';
+const rawApiArg = process.argv.find((arg) => typeof arg === 'string' && arg.startsWith(API_ARG_PREFIX));
+const parsedApiUrl = rawApiArg ? rawApiArg.slice(API_ARG_PREFIX.length).trim().replace(/\/+$/, '') : '';
+const API_BASE_URL = /^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(parsedApiUrl)
+  ? parsedApiUrl
+  : 'http://127.0.0.1:8000';
 
 /**
  * Narrow, security-hardened bridge exposed to the React renderer.

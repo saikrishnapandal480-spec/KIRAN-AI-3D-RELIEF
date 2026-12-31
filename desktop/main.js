@@ -14,9 +14,9 @@ const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
 const SESSION_PARTITION = 'persist:kiran-relief';
 
 const BACKEND_HOST = '127.0.0.1';
-const BACKEND_PORT = 8000;
-const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
-const HEALTH_URL = `${BACKEND_URL}/api/health`;
+const PREFERRED_BACKEND_PORT = 8000;
+const FALLBACK_PORT_END = 8010;
+const MAX_PORT_ATTEMPTS = 8;
 const DEV_UI_URL = 'http://127.0.0.1:5173';
 const HEALTH_POLL_INTERVAL_MS = 300;
 const HEALTH_TIMEOUT_MS = 45000;
@@ -67,6 +67,9 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 // Runtime state
+let backendPort = PREFERRED_BACKEND_PORT;
+let backendUrl = `http://${BACKEND_HOST}:${backendPort}`;
+let healthUrl = `${backendUrl}/api/health`;
 let splashWindow = null;
 let mainWindow = null;
 let backendProcess = null;
@@ -78,9 +81,17 @@ let currentStatus = {
   message: 'Initializing KIRAN AI 3D RELIEF…',
   error: null,
   backendReused: false,
-  apiBaseUrl: BACKEND_URL,
+  apiBaseUrl: backendUrl,
+  backendPort,
   uiOrigin: IS_DEV ? DEV_UI_URL : APP_ORIGIN,
 };
+
+function setBackendPort(port) {
+  backendPort = port;
+  backendUrl = `http://${BACKEND_HOST}:${port}`;
+  healthUrl = `${backendUrl}/api/health`;
+  setStatus({ apiBaseUrl: backendUrl, backendPort });
+}
 
 function setStatus(patch) {
   currentStatus = { ...currentStatus, ...patch };
@@ -136,9 +147,62 @@ function isPortOpen(host, port, timeoutMs = 800) {
   });
 }
 
-function probeKiranHealth(timeoutMs = 1500) {
+function isPortFreeOnLoopback(port) {
   return new Promise((resolve) => {
-    const req = http.get(HEALTH_URL, { timeout: timeoutMs }, (res) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', () => resolve(false));
+    server.listen({ host: BACKEND_HOST, port, exclusive: true }, () => {
+      server.close(() => resolve(true));
+    });
+  });
+}
+
+function getEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', reject);
+    server.listen({ host: BACKEND_HOST, port: 0, exclusive: true }, () => {
+      const addr = server.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      server.close(() => {
+        if (port > 0) resolve(port);
+        else reject(new Error('OS did not assign an ephemeral port on 127.0.0.1'));
+      });
+    });
+  });
+}
+
+async function selectCandidatePort(excludedPorts) {
+  // 1. Always prefer port 8000 if not excluded and actually bindable
+  if (!excludedPorts.has(PREFERRED_BACKEND_PORT)) {
+    const open = await isPortOpen(BACKEND_HOST, PREFERRED_BACKEND_PORT, 400);
+    if (!open && (await isPortFreeOnLoopback(PREFERRED_BACKEND_PORT))) {
+      return PREFERRED_BACKEND_PORT;
+    }
+  }
+  // 2. Deterministic fallback range 8001-8010
+  for (let p = PREFERRED_BACKEND_PORT + 1; p <= FALLBACK_PORT_END; p++) {
+    if (excludedPorts.has(p)) continue;
+    const open = await isPortOpen(BACKEND_HOST, p, 300);
+    if (!open && (await isPortFreeOnLoopback(p))) {
+      return p;
+    }
+  }
+  // 3. OS-assigned ephemeral loopback port
+  for (let i = 0; i < 8; i++) {
+    const p = await getEphemeralPort();
+    if (!excludedPorts.has(p)) {
+      return p;
+    }
+  }
+  throw new Error('Could not find any available local TCP port on 127.0.0.1.');
+}
+
+function probeKiranHealth(targetHealthUrl = healthUrl, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const req = http.get(targetHealthUrl, { timeout: timeoutMs }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
@@ -170,36 +234,40 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForBackendHealth(timeoutMs = HEALTH_TIMEOUT_MS) {
+async function waitForBackendHealth(targetHealthUrl, timeoutMs = HEALTH_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (backendProcess && backendProcess.exitCode !== null && ownsBackend) {
-      throw new Error(
+      const err = new Error(
         `FastAPI backend exited unexpectedly (code ${backendProcess.exitCode}). Check logs in ${getLogFilePath()}.`
       );
+      err.earlyExit = true;
+      throw err;
     }
-    const probe = await probeKiranHealth(1200);
+    const probe = await probeKiranHealth(targetHealthUrl, 1200);
     if (probe.healthy) {
       return probe;
     }
     await sleep(HEALTH_POLL_INTERVAL_MS);
   }
   throw new Error(
-    `Backend did not become healthy within ${Math.round(timeoutMs / 1000)} seconds at ${HEALTH_URL}. Check logs in ${getLogFilePath()}.`
+    `Backend did not become healthy within ${Math.round(timeoutMs / 1000)} seconds at ${targetHealthUrl}. Check logs in ${getLogFilePath()}.`
   );
 }
 
 async function startOrReuseBackend() {
   setStatus({ phase: 'starting', message: 'Checking local AI backend status…', error: null });
 
-  // 1. Check if port 8000 is already occupied
-  const occupied = await isPortOpen(BACKEND_HOST, BACKEND_PORT);
-  if (occupied) {
-    const probe = await probeKiranHealth(2000);
+  // 1. Check if preferred port 8000 already hosts a healthy KIRAN backend (never kill unrelated apps)
+  const preferredOccupied = await isPortOpen(BACKEND_HOST, PREFERRED_BACKEND_PORT, 500);
+  if (preferredOccupied && process.env.KIRAN_FORCE_NEW_BACKEND !== '1') {
+    const preferredHealthUrl = `http://${BACKEND_HOST}:${PREFERRED_BACKEND_PORT}/api/health`;
+    const probe = await probeKiranHealth(preferredHealthUrl, 1500);
     if (probe.healthy) {
       ownsBackend = false;
       backendProcess = null;
-      writeDesktopLog('Reusing already-running KIRAN AI 3D RELIEF backend on 127.0.0.1:8000 (not owned).');
+      setBackendPort(PREFERRED_BACKEND_PORT);
+      writeDesktopLog(`Reusing already-running KIRAN AI 3D RELIEF backend on ${backendUrl} (not owned).`);
       setStatus({
         phase: 'ready',
         message: 'Connected to existing local AI backend.',
@@ -207,14 +275,13 @@ async function startOrReuseBackend() {
       });
       return;
     }
-    throw new Error(
-      `Port ${BACKEND_PORT} is already in use by another application. Close the conflicting program and click Retry Startup. KIRAN will never terminate an unrelated process.`
+    writeDesktopLog(
+      `Port ${PREFERRED_BACKEND_PORT} is occupied by another application (leaving it untouched). Selecting an available alternative port automatically.`
     );
   }
 
   // 2. Determine backend command (packaged KiranBackend.exe vs dev .venv Python)
   let spawnCmd = null;
-  let spawnArgs = [];
   let spawnCwd = PROJECT_ROOT;
 
   if (app.isPackaged) {
@@ -224,7 +291,6 @@ async function startOrReuseBackend() {
       );
     }
     spawnCmd = PACKAGED_BACKEND_EXE;
-    spawnArgs = [];
     spawnCwd = path.dirname(PACKAGED_BACKEND_EXE);
   } else {
     const pythonExe = locatePythonExecutable();
@@ -234,76 +300,114 @@ async function startOrReuseBackend() {
       );
     }
     spawnCmd = pythonExe;
-    spawnArgs = ['-m', 'uvicorn', 'backend.app.main:app', '--host', BACKEND_HOST, '--port', String(BACKEND_PORT), '--workers', '1'];
     spawnCwd = PROJECT_ROOT;
   }
 
-  // 3. Configure exact allowed origin, data dir, and model dir for dev vs packaged app
   const allowedOrigin = IS_DEV ? DEV_UI_URL : APP_ORIGIN;
-  const env = {
-    ...process.env,
-    PYTHONUNBUFFERED: '1',
-    HOST: BACKEND_HOST,
-    PORT: String(BACKEND_PORT),
-    ALLOWED_ORIGINS: allowedOrigin,
-    ENABLE_PUBLIC_MODEL_DOWNLOADS: 'false',
-    EXPOSE_HARDWARE_DETAILS: 'false',
-    TRUST_PROXY_HEADERS: 'false',
-  };
+  const triedPorts = new Set();
+  let lastError = null;
 
-  if (app.isPackaged) {
-    // Store persistent user data outside Program Files; allow explicit env override for isolated testing
-    const defaultDataDir = path.join(app.getPath('userData'), 'data');
-    env.KIRAN_DATA_DIR = (process.env.KIRAN_DATA_DIR || '').trim() || defaultDataDir;
-    fs.mkdirSync(env.KIRAN_DATA_DIR, { recursive: true });
+  for (let attempt = 1; attempt <= MAX_PORT_ATTEMPTS; attempt++) {
+    let selectedPort;
+    try {
+      selectedPort = await selectCandidatePort(triedPorts);
+    } catch (err) {
+      lastError = err;
+      break;
+    }
+    triedPorts.add(selectedPort);
+    setBackendPort(selectedPort);
 
-    const defaultModelsDir = path.join(
-      process.env.LOCALAPPDATA || app.getPath('userData'),
-      'KiranAI3DRelief',
-      'models'
+    const spawnArgs = app.isPackaged
+      ? []
+      : ['-m', 'uvicorn', 'backend.app.main:app', '--host', BACKEND_HOST, '--port', String(selectedPort), '--workers', '1'];
+
+    const env = {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      HOST: BACKEND_HOST,
+      PORT: String(selectedPort),
+      KIRAN_PORT: String(selectedPort),
+      ALLOWED_ORIGINS: allowedOrigin,
+      ENABLE_PUBLIC_MODEL_DOWNLOADS: 'false',
+      EXPOSE_HARDWARE_DETAILS: 'false',
+      TRUST_PROXY_HEADERS: 'false',
+    };
+
+    if (app.isPackaged) {
+      // Store persistent user data outside Program Files; allow explicit env override for isolated testing
+      const defaultDataDir = path.join(app.getPath('userData'), 'data');
+      env.KIRAN_DATA_DIR = (process.env.KIRAN_DATA_DIR || '').trim() || defaultDataDir;
+      fs.mkdirSync(env.KIRAN_DATA_DIR, { recursive: true });
+
+      const defaultModelsDir = path.join(
+        process.env.LOCALAPPDATA || app.getPath('userData'),
+        'KiranAI3DRelief',
+        'models'
+      );
+      env.KIRAN_MODELS_DIR = (process.env.KIRAN_MODELS_DIR || '').trim() || defaultModelsDir;
+      fs.mkdirSync(env.KIRAN_MODELS_DIR, { recursive: true });
+    }
+
+    const msg =
+      selectedPort === PREFERRED_BACKEND_PORT
+        ? `Starting local FastAPI AI engine on 127.0.0.1:${selectedPort}…`
+        : `Port ${PREFERRED_BACKEND_PORT} busy — starting local AI engine on 127.0.0.1:${selectedPort}…`;
+    setStatus({ phase: 'starting', message: msg, error: null });
+    writeDesktopLog(
+      `[attempt ${attempt}/${MAX_PORT_ATTEMPTS}] Spawning backend on ${backendUrl}: ${spawnCmd} ${spawnArgs.join(' ')} (cwd=${spawnCwd}, dataDir=${env.KIRAN_DATA_DIR || 'default:backend/data'})`
     );
-    env.KIRAN_MODELS_DIR = (process.env.KIRAN_MODELS_DIR || '').trim() || defaultModelsDir;
-    fs.mkdirSync(env.KIRAN_MODELS_DIR, { recursive: true });
+
+    const child = spawn(spawnCmd, spawnArgs, {
+      cwd: spawnCwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    backendProcess = child;
+    ownsBackend = true;
+
+    child.stdout.on('data', (buf) => {
+      writeDesktopLog(`[stdout] ${buf.toString('utf8').trimEnd()}`);
+    });
+    child.stderr.on('data', (buf) => {
+      writeDesktopLog(`[stderr] ${buf.toString('utf8').trimEnd()}`);
+    });
+    child.on('error', (err) => {
+      writeDesktopLog(`[error] Failed to spawn backend: ${err.message}`);
+    });
+    child.on('exit', (code, signal) => {
+      writeDesktopLog(`[exit] Backend on port ${selectedPort} exited (code=${code}, signal=${signal})`);
+      if (backendProcess === child) {
+        backendProcess = null;
+      }
+    });
+
+    try {
+      setStatus({ phase: 'starting', message: `Waiting for AI backend health check on 127.0.0.1:${selectedPort}…`, error: null });
+      await waitForBackendHealth(healthUrl, HEALTH_TIMEOUT_MS);
+      setStatus({
+        phase: 'ready',
+        message: `AI backend ready on 127.0.0.1:${selectedPort}.`,
+        backendReused: false,
+      });
+      return;
+    } catch (err) {
+      lastError = err;
+      writeDesktopLog(`[attempt ${attempt}/${MAX_PORT_ATTEMPTS}] Failed on port ${selectedPort}: ${err.message}`);
+      await stopOwnedBackend();
+      if (!err.earlyExit) {
+        // Non-bind failure (e.g. timeout) — stop retrying endlessly
+        break;
+      }
+    }
   }
 
-  setStatus({ phase: 'starting', message: 'Starting local FastAPI AI engine (single worker)…', error: null });
-  writeDesktopLog(`Spawning backend: ${spawnCmd} ${spawnArgs.join(' ')} (cwd=${spawnCwd}, dataDir=${env.KIRAN_DATA_DIR || 'default:backend/data'})`);
-
-  const child = spawn(spawnCmd, spawnArgs, {
-    cwd: spawnCwd,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-
-  backendProcess = child;
-  ownsBackend = true;
-
-  child.stdout.on('data', (buf) => {
-    writeDesktopLog(`[stdout] ${buf.toString('utf8').trimEnd()}`);
-  });
-  child.stderr.on('data', (buf) => {
-    writeDesktopLog(`[stderr] ${buf.toString('utf8').trimEnd()}`);
-  });
-  child.on('error', (err) => {
-    writeDesktopLog(`[error] Failed to spawn backend: ${err.message}`);
-  });
-  child.on('exit', (code, signal) => {
-    writeDesktopLog(`[exit] Backend exited (code=${code}, signal=${signal})`);
-    if (backendProcess === child) {
-      backendProcess = null;
-    }
-  });
-
-  // 4. Poll /api/health every 300 ms (up to 45 s)
-  setStatus({ phase: 'starting', message: 'Waiting for AI backend health check…', error: null });
-  await waitForBackendHealth(HEALTH_TIMEOUT_MS);
-
-  setStatus({
-    phase: 'ready',
-    message: 'AI backend ready.',
-    backendReused: false,
-  });
+  const triedList = Array.from(triedPorts).join(', ') || 'none';
+  throw new Error(
+    `Could not start the local AI backend after trying port(s): ${triedList}. ${lastError ? lastError.message : ''}`
+  );
 }
 
 function stopOwnedBackend() {
@@ -422,28 +526,29 @@ function registerSessionHandlers(desktopSession) {
     });
   });
 
-  // Content Security Policy protecting the renderer window
-  const cspDev =
-    "default-src 'self' http://127.0.0.1:5173 http://127.0.0.1:8000; " +
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' http://127.0.0.1:5173; " +
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
-    "font-src 'self' data: https://fonts.gstatic.com; " +
-    "img-src 'self' data: blob: http://127.0.0.1:8000 http://127.0.0.1:5173; " +
-    "connect-src 'self' blob: http://127.0.0.1:8000 http://127.0.0.1:5173 ws://127.0.0.1:5173; " +
-    "object-src 'none'; frame-ancestors 'none';";
-
-  const cspProd =
-    "default-src 'self' app://kiran-relief; " +
-    "script-src 'self' app://kiran-relief; " +
-    "style-src 'self' 'unsafe-inline' app://kiran-relief https://fonts.googleapis.com; " +
-    "font-src 'self' data: app://kiran-relief https://fonts.gstatic.com; " +
-    "img-src 'self' data: blob: app://kiran-relief http://127.0.0.1:8000; " +
-    "connect-src 'self' blob: app://kiran-relief http://127.0.0.1:8000; " +
-    "object-src 'none'; frame-ancestors 'none';";
-
+  // Dynamic Content Security Policy permitting only the actually selected local backend origin
   desktopSession.webRequest.onHeadersReceived((details, callback) => {
     const url = details.url || '';
     if (url.startsWith(APP_ORIGIN) || url.startsWith(DEV_UI_URL)) {
+      const apiOrigin = backendUrl;
+      const cspDev =
+        `default-src 'self' http://127.0.0.1:5173 ${apiOrigin}; ` +
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' http://127.0.0.1:5173; " +
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+        "font-src 'self' data: https://fonts.gstatic.com; " +
+        `img-src 'self' data: blob: ${apiOrigin} http://127.0.0.1:5173; ` +
+        `connect-src 'self' blob: ${apiOrigin} http://127.0.0.1:5173 ws://127.0.0.1:5173; ` +
+        "object-src 'none'; frame-ancestors 'none';";
+
+      const cspProd =
+        "default-src 'self' app://kiran-relief; " +
+        "script-src 'self' app://kiran-relief; " +
+        "style-src 'self' 'unsafe-inline' app://kiran-relief https://fonts.googleapis.com; " +
+        "font-src 'self' data: app://kiran-relief https://fonts.gstatic.com; " +
+        `img-src 'self' data: blob: app://kiran-relief ${apiOrigin}; ` +
+        `connect-src 'self' blob: app://kiran-relief ${apiOrigin}; ` +
+        "object-src 'none'; frame-ancestors 'none';";
+
       const headers = { ...(details.responseHeaders || {}) };
       headers['Content-Security-Policy'] = [IS_DEV ? cspDev : cspProd];
       callback({ responseHeaders: headers });
@@ -489,6 +594,7 @@ function createSplashWindow() {
     show: !IS_SMOKE_TEST,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      additionalArguments: [`--kiran-api-url=${backendUrl}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -516,6 +622,7 @@ function createMainWindow() {
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      additionalArguments: [`--kiran-api-url=${backendUrl}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -565,7 +672,7 @@ async function runStartupFlow() {
 
       const check = await mainWindow.webContents.executeJavaScript(`
         (async () => {
-          const bridgeOk = Boolean(window.kiranDesktop && window.kiranDesktop.apiBaseUrl === 'http://127.0.0.1:8000');
+          const bridgeOk = Boolean(window.kiranDesktop && window.kiranDesktop.apiBaseUrl === '${backendUrl}');
           const noNode = typeof require === 'undefined' && typeof process === 'undefined';
           const health = await fetch(window.kiranDesktop.apiBaseUrl + '/api/health').then(r => r.json());
           const hasIdb = typeof indexedDB !== 'undefined';
@@ -601,6 +708,8 @@ async function runStartupFlow() {
       `);
       const smokePayload = JSON.stringify({
         ...check,
+        apiBaseUrl: backendUrl,
+        backendPort,
         ownsBackend,
         backendReused: currentStatus.backendReused,
         isPackaged: app.isPackaged,
